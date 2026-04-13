@@ -133,7 +133,7 @@ The app uses a default estimate of `400 words = 1 page`.
 ## Equations And Algorithms
 
 - Text containing equations and algorithms can be processed.
-- Because the core rewrite uses LLM passes, exact formatting and symbols are not guaranteed in every case.
+- Equation-like segments and math symbols are now protected with placeholders during rewriting and restored afterward, so notation is preserved exactly in normal cases.
 - For highest fidelity, validate output against source when mathematical notation or pseudocode must remain exact.
 
 ## Supported File Types

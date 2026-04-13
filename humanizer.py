@@ -154,6 +154,68 @@ HEDGES = [
     ", arguably,",
 ]
 
+MATH_SYMBOL_RE = re.compile(r'[±×÷≈≠≤≥∞∑∫√∆∂∈∉⊂⊆∪∩→←↔⇒⇔]')
+
+
+def _protect_equations_and_symbols(text: str) -> tuple[str, dict[str, str]]:
+    """
+    Protect equation-like segments and special math symbols with placeholders so
+    LLM passes do not rewrite them.
+    """
+    replacements: dict[str, str] = {}
+    counter = 0
+
+    def _store(segment: str) -> str:
+        nonlocal counter
+        token = f"[[EQN_{counter:04d}]]"
+        replacements[token] = segment
+        counter += 1
+        return token
+
+    # Protect explicit LaTeX/Math delimiters first.
+    patterns = [
+        re.compile(r'\$\$[\s\S]+?\$\$'),
+        re.compile(r'\$[^$\n]+\$'),
+        re.compile(r'\\\[[\s\S]+?\\\]'),
+        re.compile(r'\\\([^\n]+?\\\)'),
+    ]
+    protected = text
+    for pat in patterns:
+        protected = pat.sub(lambda m: _store(m.group(0)), protected)
+
+    # Protect standalone equation-like lines to preserve structure and notation.
+    def _looks_like_equation_line(line: str) -> bool:
+        s = line.strip()
+        if not s or s.startswith("[[EQN_") or len(s) > 180:
+            return False
+        op_hits = len(re.findall(r'(<=|>=|!=|=|<|>|\+|\-|\*|/|\^|%|≈|±|×|÷|∑|∫|√)', s))
+        has_math_context = bool(
+            re.search(r'(\d|\b(?:sin|cos|tan|log|ln|exp|lim|min|max)\b|[A-Za-z]\([^)]*\)|_[A-Za-z0-9]|\^[A-Za-z0-9])', s)
+        )
+        return op_hits >= 1 and has_math_context and len(s.split()) <= 24
+
+    lines = protected.splitlines(keepends=True)
+    rebuilt: list[str] = []
+    for line in lines:
+        line_body = line.rstrip('\r\n')
+        line_end = line[len(line_body):]
+        if _looks_like_equation_line(line_body):
+            rebuilt.append(_store(line_body) + line_end)
+        else:
+            rebuilt.append(line)
+    protected = ''.join(rebuilt)
+
+    # Protect special symbols that often get normalized by LLMs.
+    protected = MATH_SYMBOL_RE.sub(lambda m: _store(m.group(0)), protected)
+    return protected, replacements
+
+
+def _restore_equations_and_symbols(text: str, replacements: dict[str, str]) -> str:
+    restored = text
+    for token, original in replacements.items():
+        restored = restored.replace(token, original)
+    return restored
+
 
 def _replace_ai_tells(text: str) -> str:
     for pattern, replacement in AI_TELLS:
@@ -377,12 +439,15 @@ def _rewrite_chunk(chunk: str, target_words: int, style_key: str,
     tok       = int(target_words * 2.2)
     ctx       = f"Chunk {idx+1}/{total}. Maintain consistent formal tone with surrounding document."
 
+    protected_chunk, protected_map = _protect_equations_and_symbols(chunk)
+
     # Pass 1 — structural
     p1 = _ollama(
         PASS1_SYSTEM,
         f"{ctx}\nStyle: {style}.\n"
+        "Do not alter placeholders formatted as [[EQN_XXXX]]. Keep them exactly unchanged.\n"
         f"Target ~{target_words} words ({direction} from current {cur_wc}).\n\n"
-        f"--- TEXT ---\n{chunk}\n--- END ---",
+        f"--- TEXT ---\n{protected_chunk}\n--- END ---",
         model, tok, temp=0.85
     )
 
@@ -391,6 +456,7 @@ def _rewrite_chunk(chunk: str, target_words: int, style_key: str,
     p2 = _ollama(
         PASS2_SYSTEM,
         f"{ctx}\nStyle: {style}.\n"
+        "Do not alter placeholders formatted as [[EQN_XXXX]]. Keep them exactly unchanged.\n"
         f"Target ~{p2_wc} words (±5%).\n\n"
         f"--- TEXT ---\n{p1}\n--- END ---",
         model, int(p2_wc * 2.2), temp=0.97
@@ -398,6 +464,7 @@ def _rewrite_chunk(chunk: str, target_words: int, style_key: str,
 
     # Pass 3 — Python post-processor (no LLM call, instant)
     result = post_process(p2)
+    result = _restore_equations_and_symbols(result, protected_map)
 
     if progress_cb:
         progress_cb(idx + 1, total)
